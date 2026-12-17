@@ -388,10 +388,10 @@ class TestCodingContentGeneratorPrefixApis:
             tokenizer,
             prefix_prompts=PrefixPromptConfig(pool_size=3, length=8),
         )
-        assert len(gen._prefix_prompts) == 3
+        assert len(gen._prefix_prompt_tokens) == 3
         sample = gen.get_random_prefix_prompt()
         assert isinstance(sample, str)
-        assert sample in gen._prefix_prompts
+        assert sample in [tokenizer.decode(t) for t in gen._prefix_prompt_tokens]
 
     def test_shared_system_prompt(self, tokenizer):
         from aiperf.config.dataset.content import PrefixPromptConfig

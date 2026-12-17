@@ -53,6 +53,42 @@ def test_generate_cached_prompt_does_not_expand_special_separators() -> None:
     assert len(ordinary_tokens) == 16
 
 
+def _built_prefixes(generator: PromptGenerator) -> list[str]:
+    """Text of the pool entries that have been built so far."""
+    return [
+        generator.tokenizer.decode(tokens)
+        for tokens in generator._prefix_prompt_tokens
+        if tokens is not None
+    ]
+
+
+def test_prefix_pool_builds_only_the_prefixes_it_returns() -> None:
+    """Pool setup must not tokenize, and each prefix is built once (#1852)."""
+    tokenizer = Tokenizer.from_pretrained("builtin")
+    generator = PromptGenerator(
+        prompts=PromptConfig(),
+        prefix_prompts=PrefixPromptConfig(pool_size=1000, length=50),
+        tokenizer=tokenizer,
+    )
+    with patch.object(tokenizer, "encode", wraps=tokenizer.encode) as encode:
+        generator.initialize_prefix_pool()
+        assert encode.call_count == 0
+
+        generator._prefix_rng = MagicMock()
+        generator._prefix_rng.choice.side_effect = [7, 3, 7]
+        first, other, again = (
+            generator.get_random_prefix_prompt_tokens() for _ in range(3)
+        )
+        assert encode.call_count == 2
+
+    assert first is again
+    assert first != other
+    for tokens in (first, other):
+        text = tokenizer.decode(tokens)
+        assert tokenizer.encode(text, add_special_tokens=False) == tokens
+        assert len(tokens) == 50
+
+
 class _FixedStartRng:
     """Returns a fixed start index and counts draws."""
 
@@ -260,7 +296,7 @@ class TestPromptGeneratorComprehensive:
         assert generator.tokenizer == tokenizer
         assert generator._tokenized_corpus is not None
         assert generator._corpus_size > 0
-        assert len(generator._prefix_prompts) == 0
+        assert len(generator._prefix_prompt_tokens) == 0
         assert len(generator._cache) == 0
 
     def test_init_with_prefix_prompts(self, prefix_config):
@@ -270,8 +306,7 @@ class TestPromptGeneratorComprehensive:
             tokenizer, prompts=prompts, prefix_prompts=prefix_prompts
         )
 
-        assert len(generator._prefix_prompts) == 5
-        assert all(isinstance(prompt, str) for prompt in generator._prefix_prompts)
+        assert len(generator._prefix_prompt_tokens) == 5
 
     def test_init_corpus_initialization(self, basic_config):
         """Test that corpus is properly initialized during __init__."""
@@ -682,7 +717,7 @@ class TestPromptGeneratorComprehensive:
         assert isinstance(result, str)
         assert len(result) > 0
         # Verify it's from the prefix prompts pool
-        assert result in generator._prefix_prompts
+        assert result in _built_prefixes(generator)
 
     def test_get_random_prefix_prompt_multiple_calls(self, prefix_config):
         """Test get_random_prefix_prompt returns different prompts across calls."""
@@ -698,8 +733,9 @@ class TestPromptGeneratorComprehensive:
         assert isinstance(prompt1, str)
         assert isinstance(prompt2, str)
         # Both should be from the pool
-        assert prompt1 in generator._prefix_prompts
-        assert prompt2 in generator._prefix_prompts
+        built = _built_prefixes(generator)
+        assert prompt1 in built
+        assert prompt2 in built
 
     def test_get_random_prefix_prompt_empty_pool(self, basic_config):
         """Test get_random_prefix_prompt with empty pool."""
@@ -739,8 +775,7 @@ class TestPromptGeneratorComprehensive:
             tokenizer, prompts=prompts, prefix_prompts=prefix_prompts
         )
 
-        assert len(generator._prefix_prompts) == 5
-        assert all(isinstance(prompt, str) for prompt in generator._prefix_prompts)
+        assert len(generator._prefix_prompt_tokens) == 5
 
     def test_initialize_prefix_pool_no_corpus(self, prefix_config):
         """Test initialize_prefix_pool when corpus is not initialized."""
@@ -759,7 +794,7 @@ class TestPromptGeneratorComprehensive:
         v2 PrefixPromptConfig requires length >= 1, so we mutate the value
         post-init via Pydantic's allow-attribute-assignment behavior; if the
         config rejects 0 we test the equivalent code path where length is
-        treated as falsy and pool entries are empty strings.
+        treated as falsy and pool entries are empty.
         """
         prompts = PromptConfig(block_size=512)
         prefix_prompts = PrefixPromptConfig(pool_size=5, length=1)
@@ -771,11 +806,11 @@ class TestPromptGeneratorComprehensive:
         generator.prefix_prompts = PrefixPromptConfig.model_construct(
             pool_size=5, length=0
         )
-        generator._prefix_prompts = []
+        generator._prefix_prompt_tokens = []
         generator.initialize_prefix_pool()
 
-        assert len(generator._prefix_prompts) == 5
-        assert all(prompt == "" for prompt in generator._prefix_prompts)
+        assert generator._prefix_prompt_tokens == [[]] * 5
+        assert generator.get_random_prefix_prompt() == ""
 
     # ============================================================================
     # Shared System Prompt Tests
@@ -1093,8 +1128,8 @@ class TestPromptGeneratorRandomCorpus:
             corpus=PromptCorpus.RANDOM,
         )
         generator.initialize_prefix_pool()
-        assert len(generator._prefix_prompts) == 3
-        assert all(isinstance(p, str) for p in generator._prefix_prompts)
+        assert len(generator._prefix_prompt_tokens) == 3
+        assert isinstance(generator.get_random_prefix_prompt(), str)
 
     def test_random_corpus_shared_system_prompt_does_not_raise(self, random_tokenizer):
         """RANDOM corpus can generate a shared system prompt without a text corpus."""
@@ -1257,7 +1292,6 @@ class TestPromptGeneratorRandomCorpus:
 
         random_generator.preseed(4, np.random.default_rng(42))
         random_generator._prefix_prompt_tokens = [[7]]
-        random_generator._prefix_prompts = ["x"]
         # body 0 + a 1-token prefix -> prefix-only, which is what vLLM emits
         text = random_generator.generate(
             mean=0, stddev=0, with_prefix=True, exact_length=True

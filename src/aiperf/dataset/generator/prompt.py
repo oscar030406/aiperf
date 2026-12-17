@@ -136,10 +136,11 @@ class PromptGenerator(BaseGenerator):
         self._corpus_size = 0
         self._allowed_tokens: list[int] = []
         self._random_request_index: int = 0
-        self._prefix_prompts: list[str] = []
         self._topup_tokens: list[int] = []
         self._warned_offsets_exhausted = False
-        self._prefix_prompt_tokens: list[list[int]] = []
+        # A None entry is built from the same slot of _prefix_offsets on first use.
+        self._prefix_prompt_tokens: list[list[int] | None] = []
+        self._prefix_offsets: list[int] = []
 
         # Conversation context prompts
         self._shared_system_prompt: str | None = None
@@ -410,7 +411,13 @@ class PromptGenerator(BaseGenerator):
         return []
 
     def initialize_prefix_pool(self) -> None:
-        """Build the pool of prefix prompts, as token IDs and decoded text.
+        """Set up the pool of prefix prompts.
+
+        A corpus prefix only draws its offset here. Decoding and re-encoding a
+        long prefix takes tens of milliseconds, and a run may use a small part of
+        the pool, so :meth:`get_random_prefix_prompt_tokens` builds it on first
+        use. RANDOM prefixes are built here, because vLLM draws all of them from
+        the shared stream before the first request body.
 
         Must be called after :meth:`preseed` for the RANDOM corpus so the prefix
         draws land at vLLM's stream position (after ISLs, OSLs and offsets). A
@@ -429,43 +436,35 @@ class PromptGenerator(BaseGenerator):
 
         if length <= 0:
             self._prefix_prompt_tokens = [[] for _ in range(pool_size)]
-            self._prefix_prompts = [""] * pool_size
             return
 
-        self._prefix_prompt_tokens = [
-            self._create_prefix_tokens(length) for _ in range(pool_size)
-        ]
-        self._prefix_prompts = [
-            self.tokenizer.decode(tokens) for tokens in self._prefix_prompt_tokens
-        ]
-        self.debug(
-            lambda: (
-                f"Initialized prefix prompts pool with {len(self._prefix_prompts)} prompts"
-            )
-        )
+        if self._corpus == PromptCorpus.RANDOM:
+            self._prefix_prompt_tokens = [
+                self._create_random_prefix_tokens(length) for _ in range(pool_size)
+            ]
+        else:
+            self._prefix_offsets = [
+                self._corpus_rng.randrange(self._corpus_size) for _ in range(pool_size)
+            ]
+            self._prefix_prompt_tokens = [None] * pool_size
+        self.debug(lambda: f"Initialized prefix prompts pool with {pool_size} prompts")
 
-    def _create_prefix_tokens(self, length: int) -> list[int]:
-        """Draw and length-correct a single prefix, returning its token IDs.
+    def _create_random_prefix_tokens(self, length: int) -> list[int]:
+        """Draw and length-correct a single RANDOM prefix, returning its token IDs.
 
         Mirrors vLLM's ``RandomDataset.get_prefix``: the draw is bounded by
         ``len(allowed_tokens)`` (NOT vocab_size, which bounds the offset draws)
         and comes from the shared preseed stream. Deliberately avoids
-        :meth:`_sample_tokens` for the RANDOM corpus — that would advance
+        :meth:`_sample_tokens` — that would advance
         ``_random_request_index`` and shift every subsequent request body away
         from vLLM's ``index=i`` sequence.
         """
-        if self._corpus == PromptCorpus.RANDOM:
-            generator = getattr(self, "_preseed_rng", None) or self._corpus_rng
-            n = len(self._allowed_tokens)
-            tokens = [
-                self._allowed_tokens[int(i)]
-                for i in generator.integers(0, n, size=length)
-            ]
-        else:
-            tokens = self._sample_tokens(length)
-
-        text = self._decode_to_exact_len(tokens, length)
-        return self.tokenizer.encode(text, add_special_tokens=False)
+        generator = getattr(self, "_preseed_rng", None) or self._corpus_rng
+        n = len(self._allowed_tokens)
+        tokens = [
+            self._allowed_tokens[int(i)] for i in generator.integers(0, n, size=length)
+        ]
+        return self._decode_to_exact_len(tokens, length)[1]
 
     def generate(
         self,
@@ -525,7 +524,7 @@ class PromptGenerator(BaseGenerator):
 
     def _decode_to_exact_len(
         self, tokens: list[int], target: int, *, _max_retries: int = 10
-    ) -> str:
+    ) -> tuple[str, list[int]]:
         """Decode `tokens` to text whose re-encoded length is exactly `target`.
 
         Decodes, re-encodes to verify the round-trip token count, and trims or
@@ -538,7 +537,7 @@ class PromptGenerator(BaseGenerator):
             _max_retries: Maximum adjustment iterations before accepting mismatch.
 
         Returns:
-            The decoded prompt text.
+            The decoded prompt text and the token IDs it encodes to.
         """
         for _ in range(_max_retries):
             text = self.tokenizer.decode(tokens)
@@ -548,12 +547,13 @@ class PromptGenerator(BaseGenerator):
             # (not the original) is what produces identical prompts for the same seed.
             tokens = self.tokenizer.encode(text, add_special_tokens=False)
             if len(tokens) == target:
-                return text
+                return text, tokens
             if len(tokens) > target:
                 tokens = tokens[:target]
             else:
                 tokens = tokens + self._sample_topup_tokens(target - len(tokens))
-        return self.tokenizer.decode(tokens)
+        text = self.tokenizer.decode(tokens)
+        return text, self.tokenizer.encode(text, add_special_tokens=False)
 
     def generate_prompt(
         self,
@@ -587,7 +587,7 @@ class PromptGenerator(BaseGenerator):
         if prefix_tokens:
             tokens = list(prefix_tokens) + tokens
             target += len(prefix_tokens)
-        return self._decode_to_exact_len(tokens, target, _max_retries=_max_retries)
+        return self._decode_to_exact_len(tokens, target, _max_retries=_max_retries)[0]
 
     def _generate_cached_prompt(
         self,
@@ -788,13 +788,18 @@ class PromptGenerator(BaseGenerator):
 
         if not self._tokenized_corpus:
             raise NotInitializedError("Tokenized corpus is not initialized.")
+
+        return self._corpus_window(
+            self._corpus_rng.randrange(self._corpus_size), num_tokens
+        )
+
+    def _corpus_window(self, start_idx: int, num_tokens: int) -> list[int]:
+        """Return ``num_tokens`` corpus tokens from ``start_idx``, wrapping at the end."""
         if num_tokens > self._corpus_size:
             self.warning(
                 f"Requested prompt length {num_tokens} is longer than the corpus. "
                 f"Returning a prompt of length {self._corpus_size}."
             )
-
-        start_idx = self._corpus_rng.randrange(self._corpus_size)
 
         end_idx = start_idx + num_tokens
         prompt_tokens = self._tokenized_corpus[start_idx:end_idx]
@@ -823,7 +828,7 @@ class PromptGenerator(BaseGenerator):
         Raises:
             InvalidStateError: If the prefix prompts pool is empty.
         """
-        return self._prefix_prompts[self._random_prefix_index()]
+        return self.tokenizer.decode(self.get_random_prefix_prompt_tokens())
 
     def get_random_prefix_prompt_tokens(self) -> list[int]:
         """
@@ -839,7 +844,14 @@ class PromptGenerator(BaseGenerator):
         Raises:
             InvalidStateError: If the prefix prompts pool is empty.
         """
-        return self._prefix_prompt_tokens[self._random_prefix_index()]
+        index = self._random_prefix_index()
+        tokens = self._prefix_prompt_tokens[index]
+        if tokens is None:
+            length = self.prefix_prompts.length
+            window = self._corpus_window(self._prefix_offsets[index], length)
+            tokens = self._decode_to_exact_len(window, length)[1]
+            self._prefix_prompt_tokens[index] = tokens
+        return tokens
 
     def _generate_shared_system_prompt(self) -> None:
         """Generate the shared system prompt.

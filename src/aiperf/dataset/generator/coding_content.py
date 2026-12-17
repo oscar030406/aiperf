@@ -727,7 +727,6 @@ class CodingContentGenerator(BaseGenerator):
         # HashIdsSynthesisMixin.bpe_stable_terminator_tokens).
         self._bpe_stable_terminator_tokens: list[int] = []
 
-        self._prefix_prompts: list[str] = []
         self._prefix_prompt_tokens: list[list[int]] = []
         self._shared_system_prompt: str | None = None
         self._user_context_prompts: list[str] = []
@@ -809,13 +808,8 @@ class CodingContentGenerator(BaseGenerator):
         self._prefix_prompt_tokens = [
             list(self._sample_tokens(length, self._tool_pool)) for _ in range(pool_size)
         ]
-        self._prefix_prompts = [
-            self.tokenizer.decode(tokens) for tokens in self._prefix_prompt_tokens
-        ]
         self.debug(
-            lambda: (
-                f"Initialized coding prefix prompts pool with {len(self._prefix_prompts)} prompts"
-            )
+            lambda: f"Initialized coding prefix prompts pool with {pool_size} prompts"
         )
 
     def _random_prefix_index(self) -> int:
@@ -829,7 +823,7 @@ class CodingContentGenerator(BaseGenerator):
 
     def get_random_prefix_prompt(self) -> str:
         """Fetch a random prefix prompt from the coding corpus pool."""
-        return self._prefix_prompts[self._random_prefix_index()]
+        return self.tokenizer.decode(self.get_random_prefix_prompt_tokens())
 
     def get_random_prefix_prompt_tokens(self) -> list[int]:
         """Fetch the token IDs of a random prefix prompt from the coding pool.

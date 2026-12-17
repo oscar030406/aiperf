@@ -54,4 +54,4 @@ def test_resolve_prompt_generator_passes_prefix_prompts_to_coding(mock_tokenizer
     )
     assert isinstance(gen, CodingContentGenerator)
     assert gen.prefix_prompts is prefix
-    assert len(gen._prefix_prompts) == 2
+    assert len(gen._prefix_prompt_tokens) == 2
